@@ -25,6 +25,28 @@ export interface Pattern {
   validate?: (raw: string, text: string, start: number, end: number) => boolean
 }
 
+/** A truncated JWT still exposes its complete, independently sensitive header. */
+const JWT_HEADER_MAX_CHARS = 8192
+
+function isJwtHeader(raw: string): boolean {
+  const encoded = raw.split(".", 1)[0]
+  if (encoded.length > JWT_HEADER_MAX_CHARS) return false
+  const norm = encoded.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "")
+  if (norm.length % 4 === 1) return false
+  try {
+    const bin = atob(norm)
+    if (btoa(bin).replace(/=+$/, "") !== norm) return false
+    const value: unknown = JSON.parse(new TextDecoder().decode(new Uint8Array([...bin].map((c) => c.charCodeAt(0)))))
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+    const header = value as Record<string, unknown>
+    return typeof header.alg === "string" || typeof header.typ === "string"
+  } catch {
+    return false
+  }
+}
+
+const CREDENTIAL_KEYWORDS = "(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|refresh[_-]?token|client[_-]?secret)"
+
 export const DEFAULT_PATTERNS: readonly Pattern[] = [
   // --- private keys (whole block) ---
   {
@@ -48,15 +70,36 @@ export const DEFAULT_PATTERNS: readonly Pattern[] = [
   { id: "npm-token", category: "api-key", regex: "npm_[A-Za-z0-9]{20,}", keepLast: 4 },
   // --- tokens ---
   { id: "jwt", category: "token", regex: "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}" },
+  {
+    id: "jwt-header",
+    category: "token",
+    regex: "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]*){0,2}(?![A-Za-z0-9_-])",
+    validate: isJwtHeader,
+  },
   { id: "bearer-token", category: "token", regex: "Bearer\\s+[A-Za-z0-9._~+/=-]{20,}", flags: "i" },
   // --- credentials in URLs and connection strings ---
   { id: "basic-auth-url", category: "credential", regex: "(?<=https?://)[^\\s/:]+:[^\\s@]+(?=@)" },
   { id: "connection-string", category: "connection-string", regex: "(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis|amqp|mssql):\\/\\/[^\\s/:]+:[^\\s@]+@" },
+  // --- quoted JSON credentials (spaces and escaped characters stay inside the mask) ---
+  {
+    id: "json-credential-escaped",
+    category: "credential",
+    regex: String.raw`${CREDENTIAL_KEYWORDS}\b\\["']\s*:\s*\\(["'])((?:\\{2,}["']|[^"']){4,}?)(?=\\["'])`,
+    flags: "i",
+    maskGroup: 2,
+  },
+  {
+    id: "json-credential",
+    category: "credential",
+    regex: String.raw`${CREDENTIAL_KEYWORDS}\b["']\s*:\s*(["'])((?:\\.|[^\\]){4,}?)\1`,
+    flags: "i",
+    maskGroup: 2,
+  },
   // --- generic key=value credentials (value masked, key kept) ---
   {
     id: "credential-assignment",
     category: "credential",
-    regex: "(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|refresh[_-]?token|client[_-]?secret)\\b\\s*[:=]\\s*['\"]?(?!<REDACTED:)([^\\s'\"]{4,})",
+    regex: `${CREDENTIAL_KEYWORDS}\\b['\"]?\\s*[:=]\\s*['\"]?(?!<REDACTED:)([^\\s'\"]{4,})`,
     flags: "i",
     maskGroup: 1,
   },

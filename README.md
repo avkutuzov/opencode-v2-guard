@@ -26,14 +26,15 @@ Phase 2.5 additions:
 - `@types/*` scoped squatting (`@types/lodahs` → veto), affix squatting (`lodashjs`, `node-lodash`, `react-cli`)
 - `blockedPackages`/`allowedPackages` accept `name@version` (blocks only that version; plain `name` covers all versions)
 - post-audit: ~60s after an allowed npm install, `npm audit --json` runs in the project directory; findings are warn-only audit entries (`postAudit`, default on)
+- log scan: opencode's own shared logs are scanned incrementally at startup for secrets that leaked into `cli starting` argv logging (upstream anomalyco/opencode #66371/#64750 — the client logs argv before any plugin hook can mask it); findings are warn-only audit entries with masked previews + SHA-256 fragments, raw values never leave the module (`logScan`, default on)
 
 Known gaps: `npm exec` is not parsed; `npx -c "<string>"` contents are not scanned; versioned entries match literally (`rc@1.2.0` does not catch `rc@^1.2.0` or `rc@latest` unless written exactly); post-audit is npm-only (no yarn/pnpm audit) and its 120s timeout is enforced via `taskkill` on Windows (best-effort elsewhere); a forced-kill partial report is dropped; `corepack <pm> ...` indirection and command substitution (`$(npm i x)`) are not expanded.
 
-## Detection (29 patterns)
+## Detection (32 patterns)
 
 - API keys: OpenAI `sk-`, GitHub `ghp_`/`github_pat_`, AWS `AKIA`, Google `AIza`/`ya29.`, Slack `xox` + webhooks, Stripe, GitLab `glpat-`, Telegram bot, HuggingFace, npm
-- Tokens: JWT, `Bearer …`
-- Credentials: `password=…`, basic-auth in URLs, connection strings `scheme://user:pass@…`
+- Tokens: full JWT, standalone/truncated JWT fragments (including payload and short signature) with a JSON header validated by `alg`/`typ`, `Bearer …`
+- Credentials: `password=…`, quoted JSON/YAML credential keys and quoted string values (spaces/escapes), escaped nested JSON, basic-auth in URLs, connection strings `scheme://user:pass@…`
 - Private keys: whole PEM blocks
 - Prompt injection: instruction overrides (EN/RU), secret-path + exfil-verb combos, zero-width/bidi chars; base64/hex blobs are decoded and re-scanned (depth 1)
 - PII (RU): ИНН/СНИЛС/passport (context word required), +7/8 phones, email, bank cards (Luhn-validated), ФИО <REDACTED:pii-name> (only after a "ФИО:" marker)
@@ -75,6 +76,7 @@ OpenCode installs the npm package automatically on startup. Then `opencode servi
 | `redactOnWrite` | `true` | redact on write/shell |
 | `scanOutbound` | `true` | scrub outbound context |
 | `scanSkillsOnLoad` | `true` | scan installed skills at startup (warn-only audit) |
+| `logScan` | `true` | incremental scan of opencode's shared logs for leaked argv secrets at startup (warn-only audit; disable with `false`) |
 | `depsCheck` | `true` | intercept package installs (blocklist + typosquat) |
 | `postAudit` | `true` | npm audit ~60s after an allowed npm install (warn-only) |
 | `blockedPackages` | `[]` | extra package names blocked from install (union) |
@@ -118,6 +120,7 @@ Since v1.2.3 the outbound **context scrub is the universal content interceptor**
 - The shell hook cannot throw a veto (API limitation) — the command is replaced with `echo … && exit 1`
 - pre-v1.2.1: the pii-email regex could stall ~19s on ≥100K-char runs of its character class (base64 dumps) — fixed in v1.2.1 via RFC-length bounds (64/255)
 - v1.2.2 wire scrub: a value is scrubbed on the wire only after the guard masked it at least once in the session (the registry is admission-driven); a value that never matched any pattern anywhere is not known to the wire layer
+- Slicing can destroy other prefix/length signatures: quoted credential context and JWT fragments with a recognizable header (≤8192 chars) are covered, but isolated too-short key fragments or JWT payload/signature fragments without that header cannot be identified reliably. A secret-looking filename with zero content matches does not currently produce a warning audit event.
 - v1.2.2 persistence: a bare value without context is masked on the wire but stays raw in the local DB — patterns need context to mask at rest (see `docs/guard-9-investigation.md`)
 
 ## Development
@@ -186,14 +189,15 @@ opencode service restart
 - scoped-сквоттинг `@types/*` (`@types/lodahs` → вето), affix-сквоттинг (`lodashjs`, `node-lodash`, `react-cli`)
 - `blockedPackages`/`allowedPackages` принимают `name@version` (блокирует только эту версию; голое `name` — все версии)
 - пост-аудит: через ~60 секунд после пропущенной npm-установки в каталоге проекта запускается `npm audit --json`; находки пишутся в аудит как warn (`postAudit`, по умолчанию включён)
+- скан логов: собственные логи opencode инкрементально сканируются на старте на предмет секретов, утёкших в argv-логирование `cli starting` (upstream anomalyco/opencode #66371/#64750 — клиент логирует argv до того, как любой plugin-хук успеет замаскировать); находки — warn-записи в аудите с маскированными превью и SHA-256-фрагментами, сырые значения не покидают модуль (`logScan`, по умолчанию включён)
 
 Известные пробелы: `npm exec` не парсится; содержимое `npx -c "<строка>"` не сканируется; версионные записи сопоставляются литерально (`rc@1.2.0` не поймает `rc@^1.2.0` или `rc@latest`, если записано иначе); пост-аудит только для npm (yarn/pnpm — нет), таймаут 120s на Windows исполняется через `taskkill` (best-effort), оборванный принудительным kill отчёт отбрасывается; косвенность `corepack <pm> ...` и подстановка команд (`$(npm i x)`) не раскрываются.
 
-## Детекция (29 паттернов)
+## Детекция (32 паттернов)
 
 - API-ключи: OpenAI `sk-`, GitHub `ghp_`/`github_pat_`, AWS `AKIA`, Google `AIza`/`ya29.`, Slack `xox`+webhooks, Stripe, GitLab `glpat-`, Telegram bot, HuggingFace, npm
-- Токены: JWT, `Bearer …`
-- Креды: `password=<REDACTED:credential> basic-auth в URL, строки подключения `scheme://user:pass@…`
+- Токены: полный JWT, отдельный/усечённый JWT-фрагмент (включая payload и короткую signature) с валидацией JSON-полей заголовка `alg`/`typ`, `Bearer …`
+- Креды: quoted JSON/YAML-ключи и quoted string-значения (пробелы/escape), escaped nested JSON, `password=<REDACTED:credential>`, basic-auth в URL, строки подключения `scheme://user:pass@…`
 - Private keys: PEM-блоки целиком
 - Prompt injection: переопределение инструкций (EN/RU), связка «путь к секрету + глагол эксфильтрации», zero-width/bidi-символы; base64/hex-блобы декодируются и пересканируются (глубина 1)
 - ПДн (RU): ИНН/СНИЛС/паспорт (только с контекстным словом), телефоны +7/8, email, банковские карты (с Luhn-валидацией), ФИО (только после маркера «ФИО:»)
@@ -236,6 +240,7 @@ OpenCode сам установит npm-пакет при старте. Зате�
 | `redactOnWrite` | `true` | маскировка при записи/шелле |
 | `scanOutbound` | `true` | скраб исходящего контекста |
 | `scanSkillsOnLoad` | `true` | стартовый скан установленных скиллов (только warn-аудит) |
+| `logScan` | `true` | инкрементальный скан логов opencode на утёкшие в argv секреты при старте (только warn-аудит; отключение — `false`) |
 | `depsCheck` | `true` | перехват установки пакетов (blocklist + typosquat) |
 | `postAudit` | `true` | npm audit через ~60с после пропущенной npm-установки (только warn) |
 | `blockedPackages` | `[]` | дополнительные запрещённые имена пакетов (union) |
@@ -265,6 +270,7 @@ OpenCode сам установит npm-пакет при старте. Зате�
 - до v1.2.1: regex pii-email мог блокировать хук ~19с на ране ≥100К символов класса (base64-дампы) — исправлено в v1.2.1 границами RFC-длины (64/255)
 - shell-хук не может кидать вето (API так не умеет) — команда заменяется на `echo … && exit 1`
 - decode-and-scan не ловит: path-эвейжен (`.[e]nv`-глобы), chunk-splitting (`cut -c`), вложенный энкодинг (глубина 1), блобы >8192 символов. От случайных утечек, не от целенаправленного агента
+- Усечение может разрушить другие префиксные/длинные сигнатуры: quoted credential-контекст и JWT-фрагменты с распознанным заголовком (≤8192 символов) закрыты, но короткий изолированный обрывок ключа либо JWT payload/signature без такого заголовка надёжно не распознать. «Секретное» имя файла при нуле контентных совпадений пока не создаёт warn-событие в аудите.
 
 ## Разработка
 

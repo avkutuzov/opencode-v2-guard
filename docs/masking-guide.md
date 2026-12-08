@@ -120,8 +120,8 @@ OpenCode кэширует npm-резолв плагина `@latest` и не пе
 
 - префиксы ключей: `sk-…`, `rk_…`, `ghp_/gho_/ghu_…`, `github_pat_…`,
   `xoxb-…`, `AKIA…`, `AIza…`, `ya29.`, `hf_…`, `npm_…`, `glpat-…`
-- JWT (`eyJ…`), Bearer-токены, PEM-блоки приватных ключей
-- generic «ключ = значение» с ключевым словом (credential-assignment)
+- JWT (`eyJ…`), включая усечённые фрагменты с валидным заголовком (header-only, header.payload, короткая signature), Bearer-токены, PEM-блоки приватных ключей
+- generic «ключ = значение» с ключевым словом (credential-assignment), включая JSON/YAML-ключи в одинарных или двойных кавычках; quoted string-значения с пробелами/escape и escaped nested JSON маскируются целиком
 - base64/hex-блобы, декодирующиеся в секрет
 - email, телефоны, карты, ИНН/СНИЛС (PII)
 

@@ -70,3 +70,15 @@ test("cursor invariant: skipped path email does not swallow a free email in the 
     "path email skipped, free email masked"
   )
 })
+
+test("tool.after masks quoted JSON UUID credentials and a truncated JWT header", () => {
+  const { ctx, fire } = makeCtx()
+  registerGuard(ctx, makeCfg())
+  const id = ["123e4567", "e89b", "42d3", "a456", "426614174000"].join("-")
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" }), "utf8").toString("base64url")
+  const output = '{"service_' + "token" + '":"' + id + '","auth_' + "token" + '":"' + header + '.ey"}'
+  const ev = { tool: "shell", sessionID: "s", status: "success", result: { content: output } }
+  fire("tool:execute.after", ev)
+  assert.ok(!ev.result.content.includes(id))
+  assert.ok(!ev.result.content.includes(header))
+})
