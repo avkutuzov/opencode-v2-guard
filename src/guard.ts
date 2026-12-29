@@ -39,6 +39,48 @@ function keepValue(key: string): boolean {
 }
 
 /**
+ * GUARD-9 second pass companion (docs/wire-toolcall-json-investigation.md):
+ * a string that looks like an embedded JSON document (tool-call `arguments`
+ * is provider-parsed JSON). Pattern substitution directly on the ENCODED form
+ * can swallow an escape boundary — `credential-assignment` matched
+ * `secret:` + `\s*\` in an encoded python snippet, the captured trailing `\`
+ * was the first half of a `\"` escape, and the mask left an orphan quote:
+ * `JSON.parse(arguments)` failed with HTTP 422 on every retry, bricking the
+ * session. Such strings are redacted on the DECODED value and re-stringified,
+ * which keeps validity by construction. A cheap first-char check avoids
+ * parsing every long string.
+ */
+function tryParseJsonContainer(s: string): Record<string, unknown> | unknown[] | undefined {
+  const t = s.trimStart()
+  if (!(t.startsWith("{") || t.startsWith("["))) return undefined
+  try {
+    const v: unknown = JSON.parse(s)
+    return isRecord(v) || Array.isArray(v) ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** one mutable `arguments` string, addressable through its parent record */
+interface ArgSlot {
+  parent: Record<string, unknown>
+  original: string
+}
+
+/** Collect every `arguments` string slot in the parsed body (pre-mutation snapshot). */
+function collectArgSlots(value: unknown, out: ArgSlot[] = []): ArgSlot[] {
+  if (Array.isArray(value)) {
+    for (const v of value) collectArgSlots(v, out)
+  } else if (isRecord(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "arguments" && typeof v === "string") out.push({ parent: value, original: v })
+      else collectArgSlots(v, out)
+    }
+  }
+  return out
+}
+
+/**
  * Recursively count (and optionally mask) secret matches in string values.
  * Skips match-anchors and path-like keys (paths are policy-checked, not rewritten).
  * When `cats` is given, the matched categories are collected into it.
@@ -59,6 +101,17 @@ function deepRedact(value: unknown, patterns: readonly Pattern[], mutate: boolea
     let n = 0
     for (const [k, v] of Object.entries(value)) {
       if (typeof v === "string") {
+        // embedded JSON (tool-call arguments) is redacted decoded + re-stringified
+        // (see tryParseJsonContainer for the 422 incident this prevents)
+        if (k === "arguments") {
+          const inner = tryParseJsonContainer(v)
+          if (inner !== undefined) {
+            const c = deepRedact(inner, patterns, mutate, undefined, opts, cats)
+            if (mutate && c > 0) value[k] = JSON.stringify(inner)
+            n += c
+            continue
+          }
+        }
         if (!keepValue(k)) {
           const r = redact(v, patterns, opts)
           if (r.matches.length > 0) {
@@ -139,6 +192,18 @@ function deepScrubValues(value: unknown, forms: readonly { form: string; categor
     let n = 0
     for (const [k, v] of Object.entries(value)) {
       if (typeof v === "string") {
+        // embedded JSON is scrubbed on the decoded tree too — a raw remembered
+        // value containing `\` could otherwise split a `\\` escape pair in the
+        // encoded form (same 422 class as the pattern pass)
+        if (k === "arguments") {
+          const inner = tryParseJsonContainer(v)
+          if (inner !== undefined) {
+            const c = deepScrubValues(inner, forms, mutate, cats)
+            if (mutate && c > 0) value[k] = JSON.stringify(inner)
+            n += c
+            continue
+          }
+        }
         const r = scrubRemembered(v, forms, mutate, cats)
         if (r.n > 0) {
           n += r.n
@@ -843,6 +908,14 @@ export function registerGuard(ctx: Ctx, cfg: GuardConfig): () => Promise<void> {
           }
           const mutate = cfg.mode === "enforce"
           const cats = new Set<string>()
+          // belt and braces for the 422 incident class: snapshot every
+          // arguments slot, then verify each mutated one still parses —
+          // guard must never be able to emit invalid provider-parsed JSON.
+          // Only slots whose ORIGINAL was a JSON container are tracked:
+          // plain-string arguments carry no JSON contract.
+          const argSlots = mutate
+            ? collectArgSlots(parsed).filter((s) => tryParseJsonContainer(s.original) !== undefined)
+            : []
           const n = deepRedact(parsed, patterns, mutate, undefined, scanOpts, cats)
           // GUARD-9 second pass: patterns cannot see a bare value without its
           // `key=` context, nor a body serialized from a copy taken before the
@@ -850,6 +923,22 @@ export function registerGuard(ctx: Ctx, cfg: GuardConfig): () => Promise<void> {
           // session are replaced literally (see the registry comment).
           const vn = deepScrubValues(parsed, wireValueForms(rememberedFor(event.sessionID)), mutate, cats)
           if (n + vn === 0 || !mutate) return
+          let reverted = 0
+          for (const slot of argSlots) {
+            const cur = slot.parent.arguments
+            if (typeof cur !== "string" || cur === slot.original) continue
+            try {
+              JSON.parse(cur)
+            } catch {
+              slot.parent.arguments = slot.original
+              reverted++
+            }
+          }
+          if (reverted > 0) {
+            // visibility: a revert means redaction was skipped for that field
+            // (the raw text may reach the provider) — audit it loudly
+            audit(cfg, { ts: now(), kind: "context", sessionID: event.sessionID, categories: ["wire-args-reverted"], count: reverted, action: "warn", detail: "wire" })
+          }
           const newText = JSON.stringify(parsed)
           const headers = new Headers(req.headers)
           headers.set("content-length", String(Buffer.byteLength(newText, "utf8")))
